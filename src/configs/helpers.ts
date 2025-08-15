@@ -1,23 +1,25 @@
-import imageHash from "image-hash";
-import Jimp from "jimp";
+import imghash from 'imghash';
+import { Jimp } from "jimp";
 import path from "path";
 import fs from "fs";
-import { promisify } from "util";
-
-// Promisify imageHash for better async/await support
-const hashImage = promisify(imageHash.hash);
+import { promises as fsp } from "fs";
+import { file as tmpFile } from "tmp-promise";
 
 /**
  * Calculates a perceptual hash for a given image buffer.
- * @param buffer - Image buffer (e.g., from multer upload)
- * @returns Promise resolving to the hash string.
+ * Uses a temporary file since `imghash` does not support direct Buffer input.
  */
 export const calculateImageHash = async (buffer: Buffer): Promise<string> => {
+  const { path: tmpPath, cleanup } = await tmpFile({ postfix: '.jpg' });
+
   try {
-    const hash = await hashImage(buffer, 16, "hex");
+    await fsp.writeFile(tmpPath, buffer);
+    const hash = await imghash.hash(tmpPath, 16, 'hex');
     return hash;
   } catch (error) {
     throw error;
+  } finally {
+    cleanup(); // Clean up temp file even on error
   }
 };
 
@@ -33,13 +35,13 @@ export const extractHiddenData = async (buffer: Buffer): Promise<{
 } | { error: string }> => {
   try {
     const image = await Jimp.read(buffer);
-    const width = image.getWidth();
-    const height = image.getHeight();
+    const width = image.width;
+    const height = image.height;
 
     let suspiciousPixels = 0;
     let lsbData = "";
 
-    image.scan(0, 0, width, height, (x, y, idx) => {
+    image.scan(0, 0, width, height, (x: number, y: number, idx: number) => {
       const red = image.bitmap.data[idx];
       const green = image.bitmap.data[idx + 1];
       const blue = image.bitmap.data[idx + 2];
