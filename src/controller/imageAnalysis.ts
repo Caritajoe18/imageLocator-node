@@ -1,3 +1,4 @@
+// src/controller/imageAnalysis.ts
 import { Request, Response } from 'express';
 import exifr from 'exifr';
 import sharp from 'sharp';
@@ -6,138 +7,97 @@ import axios from 'axios';
 import path from 'path';
 import { calculateImageHash, extractHiddenData, reverseImageSearch } from '../configs/helpers';
 
-/**
- * Controller to analyze an uploaded image file.
- * Extracts metadata, calculates hashes, checks for steganography, and generates reverse image search links.
- */
+const ok = (res: Response, data: any) => res.json({ success: true, ...data });
+const fail = (res: Response, code: number, message: string) =>
+  res.status(code).json({ success: false, error: message });
+
 export const analyzeUploadedImage = async (req: Request, res: Response) => {
   try {
-    // Ensure a file was uploaded
-    if (!req.file) {
-      return res.status(400).json({ error: 'No image file provided' });
-    }
+    if (!req.file) return fail(res, 400, 'No file uploaded');
 
     const imageBuffer = req.file.buffer;
     const originalName = req.file.originalname;
 
-    // Extract EXIF and other metadata using exifr
+    // Metadata
     const exifData = await exifr.parse(imageBuffer, {
       gps: true, exif: true, iptc: true, icc: true, jfif: true,
       ihdr: true, tiff: true, makerNote: true, userComment: true
-    }).catch(err => ({ error: err.message }));
+    }).catch(err => ({ _error: err.message }));
 
-    // Extract image properties like dimensions, format, etc.
-    const sharpMetadata = await sharp(imageBuffer).metadata();
+    const sharpMeta = await sharp(imageBuffer).metadata();
 
-    // Compute file-level cryptographic hashes
-    const fileHash = {
-      md5: crypto.createHash('md5').update(imageBuffer).digest('hex'),
-      sha1: crypto.createHash('sha1').update(imageBuffer).digest('hex'),
-      sha256: crypto.createHash('sha256').update(imageBuffer).digest('hex')
-    };
+    // Cryptographic hashes
+    const md5 = crypto.createHash('md5').update(imageBuffer).digest('hex');
+    const sha1 = crypto.createHash('sha1').update(imageBuffer).digest('hex');
+    const sha256 = crypto.createHash('sha256').update(imageBuffer).digest('hex');
 
-    // Calculate perceptual hash for duplicate/similar image detection
-    const perceptualHash = await calculateImageHash(imageBuffer).catch(err => ({ error: err.message }));
+    // Perceptual hash
+    const pHash = await calculateImageHash(imageBuffer).catch(e => `error:${e.message}`);
 
-    // Analyze image for possible hidden data (steganography)
-    const hiddenData = await extractHiddenData(imageBuffer);
+    // Basic LSB stats
+    const lsb = await extractHiddenData(imageBuffer);
 
-    // Generate reverse image search URLs
-    const reverseSearchUrls = await reverseImageSearch(imageBuffer);
+    // Reverse image search entry points
+    const reverse = await reverseImageSearch(imageBuffer);
 
-    // Extract geolocation data if available
-    const locationData = (exifData && exifData.latitude && exifData.longitude) ? {
-      latitude: exifData.latitude,
-      longitude: exifData.longitude,
-      altitude: exifData.altitude || null,
-      googleMapsUrl: `https://www.google.com/maps?q=${exifData.latitude},${exifData.longitude}`,
-      coordinates: `${exifData.latitude}, ${exifData.longitude}`
-    } : null;
-
-    // Extract date/time information from metadata
-    const dateTimeData = exifData ? {
-      dateTimeOriginal: exifData.DateTimeOriginal || null,
-      dateTime: exifData.DateTime || null,
-      createDate: exifData.CreateDate || null,
-      modifyDate: exifData.ModifyDate || null,
-      timeZone: exifData.TimeZoneOffset || null
-    } : null;
-
-    // Extract camera and device information
-    const cameraData = exifData ? {
-      make: exifData.Make || null,
-      model: exifData.Model || null,
-      software: exifData.Software || null,
-      lens: exifData.LensModel || null,
-      focalLength: exifData.FocalLength || null,
-      aperture: exifData.FNumber || null,
-      iso: exifData.ISO || null,
-      shutterSpeed: exifData.ShutterSpeedValue || exifData.ExposureTime || null,
-      flash: exifData.Flash || null,
-      whiteBalance: exifData.WhiteBalance || null
-    } : null;
-
-    // Send response with all gathered image insights
-    res.json({
-      success: true,
+    return ok(res, {
       filename: originalName,
-      fileInfo: {
-        size: req.file.size,
-        mimetype: req.file.mimetype,
-        sizeFormatted: (req.file.size / 1024 / 1024).toFixed(2) + ' MB'
-      },
-      imageProperties: sharpMetadata,
-      location: locationData,
-      dateTime: dateTimeData,
-      camera: cameraData,
-      hashes: {
-        file: fileHash,
-        perceptual: perceptualHash
-      },
-      hiddenData,
-      reverseSearch: reverseSearchUrls,
-      exifRaw: exifData,
-      metadata: sharpMetadata
+      size: req.file.size,
+      mimetype: req.file.mimetype,
+      hashes: { md5, sha1, sha256, pHash },
+      sharp: sharpMeta,
+      exif: exifData,
+      lsb,
+      reverse
     });
-
   } catch (error: any) {
-    console.error('Analysis error:', error);
-    res.status(500).json({ success: false, error: error.message });
+    console.error('analyzeUploadedImage error:', error);
+    return fail(res, 500, error.message || 'Internal error');
   }
 };
 
-/**
- * Controller to analyze an image from a remote URL.
- * Downloads the image, simulates an upload, and reuses the uploaded image analysis.
- */
 export const analyzeImageFromUrl = async (req: Request, res: Response) => {
   try {
-    const { imageUrl } = req.body;
+    const { imageUrl } = req.body || {};
+    if (!imageUrl) return fail(res, 400, 'imageUrl is required');
 
-    if (!imageUrl) {
-      return res.status(400).json({ error: 'No image URL provided' });
-    }
-
-    // Download image from the provided URL
-    const response = await axios.get(imageUrl, {
+    const response = await axios.get<ArrayBuffer>(imageUrl, {
       responseType: 'arraybuffer',
-      timeout: 30000, // Timeout after 30s
-      maxContentLength: 50 * 1024 * 1024 // Max 50MB image
+      timeout: 15000,
+      headers: { 'User-Agent': 'Mozilla/5.0' }
     });
 
-    // Simulate uploaded file structure for reuse in analyzeUploadedImage
+    const contentType = response.headers['content-type']?.toLowerCase() || '';
+    if (!contentType.startsWith('image/')) {
+      return fail(res, 400, `URL did not return an image. Got: ${contentType}`);
+    }
+
+    let buffer = Buffer.from(response.data);
+
+    // Convert unsupported formats to JPEG
+    const supportedMimeTypes = ['image/jpeg', 'image/png', 'image/bmp', 'image/tiff'];
+    if (!supportedMimeTypes.includes(contentType)) {
+      const convertedBuffer = await sharp(buffer).jpeg().toBuffer();
+      buffer = Buffer.from(convertedBuffer);
+    }
+
+    // Synthesize an Express.Multer.File-like object so we can reuse the logic
     req.file = {
-      buffer: Buffer.from(response.data),
+      fieldname: 'image',
       originalname: path.basename(imageUrl) || 'downloaded-image',
-      size: response.data.byteLength,
-      mimetype: response.headers['content-type'] || 'image/jpeg'
-    } as Express.Multer.File;
+      encoding: '7bit',
+      mimetype: supportedMimeTypes.includes(contentType) ? contentType : 'image/jpeg',
+      size: buffer.length,
+      destination: '',
+      filename: '',
+      path: '',
+      buffer,
+      stream: undefined as any
+    } as unknown as Express.Multer.File;
 
-    // Reuse the existing logic
     return analyzeUploadedImage(req, res);
-
   } catch (error: any) {
-    console.error('URL analysis error:', error);
-    res.status(500).json({ success: false, error: error.message });
+    console.error('analyzeImageFromUrl error:', error);
+    return fail(res, 500, error.message || 'Internal error');
   }
 };
