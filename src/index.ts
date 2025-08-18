@@ -14,7 +14,9 @@ app.use(bodyParser.urlencoded({ extended: true })); // Optional: handle URL-enco
 
 // Routes
 app.use('/locate', imageRoutes);
-
+app.get('/', (req, res) => {
+    res.send('Welcome 😊');
+  })
 // Start server
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
